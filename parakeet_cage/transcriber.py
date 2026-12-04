@@ -162,6 +162,35 @@ def _join(parts: Sequence[str]) -> str:
     return " ".join(part.strip() for part in parts if part and part.strip())
 
 
+def _preload_onnxruntime() -> None:
+    """Load the ONNX Runtime that ships with sherpa-onnx before sherpa-onnx itself.
+
+    sherpa-onnx's extension finds `libonnxruntime.so` through `$ORIGIN`, i.e. only
+    when both land in the same site-packages directory. On Fedora a venv keeps
+    platform wheels in `lib64/` and pure ones in `lib/`, so the two can end up apart,
+    and the loader then picks up a system `/lib64/libonnxruntime.so` of another
+    version ("version `VERS_1.x' not found"). Loading the bundled copy first by
+    absolute path makes the loader reuse it for that dependency (same soname).
+    """
+    import ctypes
+    import importlib.metadata
+
+    try:
+        dist = importlib.metadata.distribution("sherpa-onnx-core")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    for entry in dist.files or ():
+        if Path(str(entry)).name.startswith("libonnxruntime.so"):
+            path = Path(dist.locate_file(entry))
+            if path.is_file():
+                try:
+                    ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+                    logger.debug("Preloaded %s", path)
+                except OSError as e:
+                    logger.warning("Could not preload %s: %s", path, e)
+                return
+
+
 class Transcriber:
     """Wraps a sherpa-onnx offline recognizer for 16 kHz mono speech."""
 
@@ -178,6 +207,7 @@ class Transcriber:
         hotwords_score: float = DEFAULT_HOTWORDS_SCORE,
     ) -> None:
         """Build the recognizer from the local model directory."""
+        _preload_onnxruntime()
         import sherpa_onnx
 
         model_dir = resolve_local_model_path(model_path)

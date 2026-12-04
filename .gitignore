@@ -10,3 +10,6 @@ dist/
 .venv/
 venv/
 models/
+
+# Local-only
+.claude/settings.local.json

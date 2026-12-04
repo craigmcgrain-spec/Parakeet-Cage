@@ -88,7 +88,7 @@ def build_config(
         record_hotkey=record_hotkey.strip(),
         quit_hotkey=quit_hotkey.strip(),
         model_path=model_path.strip(),
-        speech_model=model_path.strip() or base.speech_model,
+        speech_model=model_path.strip(),
         audio_device=audio_device.strip(),
     )
 
@@ -154,11 +154,12 @@ class SettingsWindow:
         grid.attach(model_label, 0, 3, 1, 1)
 
         model_entry = Gtk.Entry()
-        model_entry.set_text(self.cfg.model_path or "moondream/parakeet-redux")
+        model_entry.set_text(self.cfg.model_path or "")
+        model_entry.set_placeholder_text("installed model")
         grid.attach(model_entry, 1, 3, 1, 1)
 
         model_hint = Gtk.Label(
-            label="<small><i>HuggingFace repo ID or local checkpoint path</i></small>",
+            label="<small><i>Leave empty for the installed model, or give a local model folder</i></small>",
             use_markup=True,
             xalign=0,
         )

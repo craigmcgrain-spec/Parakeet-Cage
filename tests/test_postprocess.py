@@ -120,7 +120,7 @@ def test_pipeline_saves_entries_through_to_the_file(tmp_path):
     assert 'aliases = ["castrell"]' in lexicon_path.read_text(encoding="utf-8")
 
 
-MODEL_TOKENIZER = Path(__file__).resolve().parent.parent / "models" / "parakeet-redux" / "tokenizer.json"
+from parakeet_cage.lexicon import RARITY_TOKENIZER as MODEL_TOKENIZER
 
 
 def test_auto_entries_apply_alongside_your_own_dictionary(tmp_path):

@@ -49,7 +49,8 @@ class _StubTranscriber:
     def load(self, **_kwargs) -> None:
         self.ready = True
 
-    def transcribe(self, _audio: bytes) -> str:
+    def transcribe(self, _audio, hotwords=()) -> str:
+        self.hotwords = list(hotwords)
         return self.transcript
 
 
@@ -138,3 +139,35 @@ def test_main_version_flag(capsys):
 
     assert exit_info.value.code == 0
     assert parakeet_cage.__version__ in capsys.readouterr().out
+
+
+@patch("parakeet_cage.app.paste_text")
+def test_dictionary_words_are_passed_as_hotwords(mock_paste, tmp_path):
+    (tmp_path / "lexicon.toml").write_text(
+        'schema_version = 1\n\n[[word]]\nword = "kestrel"\naliases = ["castrell"]\n'
+        '\n[[word]]\nword = "OAuth"\nenabled = false\n',
+        encoding="utf-8",
+    )
+    app = _ready_app(tmp_path, "we use kestrel")
+    app._on_stop_record()
+    time.sleep(0.3)
+    assert app.transcriber.hotwords == ["kestrel"]
+
+
+@patch("parakeet_cage.app.paste_text")
+def test_hotwords_can_be_switched_off(mock_paste, tmp_path):
+    (tmp_path / "lexicon.toml").write_text(
+        'schema_version = 1\n\n[[word]]\nword = "kestrel"\n', encoding="utf-8"
+    )
+    app = _ready_app(tmp_path, "we use kestrel")
+    app.config.hotwords = False
+    app._on_stop_record()
+    time.sleep(0.3)
+    assert app.transcriber.hotwords == []
+
+
+def test_recorder_follows_the_audio_config(tmp_path):
+    cfg = Config(audio_preroll_ms=300, audio_tail_ms=0, audio_keep_open=False,
+                 text=TextConfig(lexicon_path=str(tmp_path / "lexicon.toml")))
+    app = Application(config=cfg, config_path=tmp_path / "config.toml")
+    assert app.recorder.preroll_s == 0.3 and app.recorder.tail_s == 0 and app.recorder.keep_open is False

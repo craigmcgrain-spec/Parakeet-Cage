@@ -4,7 +4,50 @@ All notable changes to Parakeet Cage. This project adheres to
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] — 2026-12-04
+
+New speech engine and a cleaner audio path: Parakeet Cage runs again on Fedora 45 (Python 3.15),
+and should recognise noticeably more of what you say.
+
+### Why
+
+Fedora 45 moved `python3` to 3.15. Everything installed by 1.x's `pip install --user` lived in the
+3.14 user site, so the app no longer started, and its runtime (kestrel 0.9.2, `requires_python <3.15`)
+cannot be installed on 3.15 at all.
+
+### Changed
+
+- **Engine: sherpa-onnx + NVIDIA Parakeet TDT 0.6b v2 (int8)** replaces kestrel + Parakeet Redux.
+  sherpa-onnx has wheels for Python 3.11–3.15 and needs no PyTorch. On the sherpa-onnx project's
+  FLEURS English test, v2 measures 6.5% WER against 11.2% for v3 (the model Redux was compressed
+  from). English only; Redux's 25 languages are gone.
+- **Hotwords**: enabled dictionary words (yours and Auto's) bias beam search while decoding, so rare
+  words can be recognised instead of only rewritten afterwards. `[model] hotwords`, `hotwords_score`.
+- **Installer builds a venv** (`~/.local/share/parakeet-cage/venv`, `--system-site-packages`) and
+  links `~/.local/bin/parakeet-cage` into it. Re-running `./install.sh` after a distribution upgrade
+  notices the venv belongs to an older Python and rebuilds it. Old `pip --user` scripts are replaced.
+- **Model download** comes from the sherpa-onnx GitHub release (~482 MB archive, ~661 MB installed):
+  archive and each extracted file are sha256-pinned; only the listed files are extracted.
+- The weights are no longer in the repository and git-lfs is no longer needed. Parakeet Redux's
+  tokenizer stays, as `parakeet_cage/data/rarity-tokenizer.json`, for the dictionary's rarity guard.
+- `[model] path` now defaults to `""` (the installed model); the old `models/parakeet-redux` value is
+  read as the default.
+- AppImage: the model is no longer bundled by default (`PARAKEET_BUNDLE_MODEL=1` to bundle it).
+
+### Added
+
+- **Pre-roll**: the microphone stays open while idle and keeps the last 0.4 s, so the first syllable
+  is no longer lost while a stream opens (`[audio] keep_open`, `preroll_ms`). KDE shows the
+  microphone as in use while the app runs.
+- **Tail**: recording continues 0.25 s after the hotkey is released (`[audio] tail_ms`).
+- **Signal chain**: 16 kHz capture first (PipeWire resamples); otherwise band-limited FFT resampling
+  instead of linear interpolation (which aliased 8–24 kHz into the speech band); DC and sub-80 Hz
+  removal; peak normalisation to about -3 dBFS with at most +26 dB gain (`[audio] normalize`);
+  0.3 s silence padding. Recordings over 20 s are split at the quietest point.
+- **Benchmark**: `parakeet-cage --bench-record DIR` records your phrases; `--bench DIR` prints word
+  error rate for plain audio, cleaned audio, + hotwords, + dictionary fixes.
+
+## [1.4.0] — untagged; shipped as part of 2.0.0
 
 The model now ships with the repository, and one command installs everything - including the
 question of whether to download it.

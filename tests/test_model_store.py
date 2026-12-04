@@ -1,7 +1,8 @@
 """Tests for parakeet_cage.model_store"""
 import hashlib
+import io
 from pathlib import Path
-import urllib.request
+import tarfile
 
 import pytest
 
@@ -16,29 +17,49 @@ def _sparse(path: Path, size: int) -> Path:
     return path
 
 
-def _full_weights(directory: Path) -> Path:
+def _full_model(directory: Path) -> Path:
     """A directory that passes the size checks of the real pinned manifest."""
     for spec in model_store.MODEL_FILES:
         _sparse(directory / spec.name, spec.size)
     return directory
 
 
-LFS_POINTER = (
-    "version https://git-lfs.github.com/spec/v1\n"
-    "oid sha256:78ec25733ee0d0c1586d1346fc86db9d0c2e436e3a8ab1d32a82d1bb8f848d21\n"
-    "size 177774490\n"
-)
+def _spec(name: str, payload: bytes) -> model_store.ModelFile:
+    return model_store.ModelFile(name, len(payload), hashlib.sha256(payload).hexdigest())
 
-SPECS = (
-    model_store.ModelFile("a.bin", 11, hashlib.sha256(b"hello world").hexdigest()),
-    model_store.ModelFile("b.bin", 4, hashlib.sha256(b"abcd").hexdigest()),
-)
+
+FILES = {"a.bin": b"hello world", "b.txt": b"abcd"}
+SPECS = tuple(_spec(name, payload) for name, payload in FILES.items())
+
+
+def _archive(tmp_path: Path, files=FILES, prefix="pkg", extra=None) -> Path:
+    """A .tar.bz2 shaped like the release asset: files under one top-level folder."""
+    path = tmp_path / "model.tar.bz2"
+    with tarfile.open(path, "w:bz2") as tar:
+        for name, payload in {**files, **(extra or {})}.items():
+            info = tarfile.TarInfo(f"{prefix}/{name}" if prefix else name)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+    return path
+
+
+def _fetch(tmp_path, archive: Path, dest=None, specs=SPECS, **kwargs):
+    data = archive.read_bytes()
+    options = dict(
+        files=specs,
+        url=archive.as_uri(),
+        archive_size=len(data),
+        archive_sha256=hashlib.sha256(data).hexdigest(),
+        member_prefix="pkg",
+    )
+    options.update(kwargs)
+    return model_store.fetch_model(dest or tmp_path / "dest", **options)
 
 
 def test_check_weights_ok_on_pinned_sizes(tmp_path):
-    check = model_store.check_weights(_full_weights(tmp_path / "w"))
+    check = model_store.check_weights(_full_model(tmp_path / "w"))
     assert check.ok and check.status == model_store.OK
-    assert "2bf1286" in check.detail
+    assert model_store.MODEL_NAME in check.detail
 
 
 def test_check_weights_missing_directory(tmp_path):
@@ -46,119 +67,96 @@ def test_check_weights_missing_directory(tmp_path):
 
 
 def test_check_weights_missing_file(tmp_path):
-    directory = _full_weights(tmp_path / "w")
-    (directory / "tokenizer.json").unlink()
+    directory = _full_model(tmp_path / "w")
+    (directory / "tokens.txt").unlink()
     check = model_store.check_weights(directory)
     assert check.status == model_store.MISSING
-    assert "tokenizer.json" in check.detail
-
-
-def test_check_weights_detects_lfs_pointer(tmp_path):
-    directory = _full_weights(tmp_path / "w")
-    (directory / "model.safetensors").write_text(LFS_POINTER)
-    check = model_store.check_weights(directory)
-    assert check.status == model_store.POINTER
-    assert "git-lfs pointer" in check.detail
-    assert "git lfs pull" in check.detail
+    assert "tokens.txt" in check.detail
 
 
 def test_check_weights_detects_truncated_file(tmp_path):
-    directory = _full_weights(tmp_path / "w")
-    _sparse(directory / "model.safetensors", 4096)
+    directory = _full_model(tmp_path / "w")
+    _sparse(directory / "encoder.int8.onnx", 4096)
     check = model_store.check_weights(directory)
     assert check.status == model_store.CORRUPT
-    assert "expected 177774490 B" in check.detail
+    assert "expected 652282309 B" in check.detail
 
 
-def test_is_lfs_pointer_ignores_real_and_unreadable_files(tmp_path):
-    real = _sparse(tmp_path / "model.safetensors", 177774490)
-    assert model_store.is_lfs_pointer(real) is False
-    assert model_store.is_lfs_pointer(tmp_path / "absent") is False
-
-
-def _source(tmp_path: Path, contents: dict) -> Path:
-    root = tmp_path / "source"
-    root.mkdir(parents=True, exist_ok=True)
-    for name, payload in contents.items():
-        (root / name).write_bytes(payload)
-    return root
-
-
-def test_fetch_model_installs_and_verifies(tmp_path):
-    source = _source(tmp_path, {"a.bin": b"hello world", "b.bin": b"abcd"})
-    dest = tmp_path / "dest"
+def test_fetch_extracts_only_the_listed_files_and_verifies_them(tmp_path):
+    archive = _archive(tmp_path, extra={"test_wavs/0.wav": b"RIFF"})
     progress = []
-    model_store.fetch_model(
-        dest,
-        files=SPECS,
-        base_url=f"file://{source}",
-        on_progress=lambda name, done, total: progress.append((name, done, total)),
-    )
+    dest = _fetch(tmp_path, archive, on_progress=lambda *args: progress.append(args))
     assert (dest / "a.bin").read_bytes() == b"hello world"
-    assert (dest / "b.bin").read_bytes() == b"abcd"
-    assert ("a.bin", 11, 11) in progress
-    assert not list(dest.glob("*.part"))
+    assert (dest / "b.txt").read_bytes() == b"abcd"
+    assert not (dest / "test_wavs").exists()
+    assert progress and progress[-1][1] == progress[-1][2]
+    assert not [p for p in dest.parent.iterdir() if p.name.startswith(".fetch-")]
 
 
-def test_fetch_model_skips_files_that_already_match(tmp_path):
-    source = _source(tmp_path, {"a.bin": b"hello world", "b.bin": b"abcd"})
-    dest = tmp_path / "dest"
+def test_fetch_skips_a_model_that_is_already_installed(tmp_path):
+    archive = _archive(tmp_path)
     calls = []
 
-    def counting_opener(url, timeout=None):
+    def opener(url, timeout=None):
         calls.append(url)
+        import urllib.request
         return urllib.request.urlopen(url, timeout=timeout)
 
-    model_store.fetch_model(dest, files=SPECS, base_url=f"file://{source}", opener=counting_opener)
-    assert len(calls) == 2
-    calls.clear()
-    model_store.fetch_model(dest, files=SPECS, base_url=f"file://{source}", opener=counting_opener)
-    assert calls == []
+    _fetch(tmp_path, archive, opener=opener)
+    _fetch(tmp_path, archive, opener=opener)
+    assert len(calls) == 1
 
 
-def test_fetch_model_rejects_hash_mismatch_and_keeps_nothing(tmp_path):
-    source = _source(tmp_path, {"a.bin": b"hello world"})
-    wrong = (model_store.ModelFile("a.bin", 11, hashlib.sha256(b"different").hexdigest()),)
+def test_fetch_rejects_an_archive_with_the_wrong_hash(tmp_path):
+    archive = _archive(tmp_path)
     dest = tmp_path / "dest"
     with pytest.raises(model_store.ModelFetchError) as excinfo:
-        model_store.fetch_model(dest, files=wrong, base_url=f"file://{source}")
+        _fetch(tmp_path, archive, dest=dest, archive_sha256="0" * 64)
     assert "sha256" in str(excinfo.value)
     assert not (dest / "a.bin").exists()
-    assert not list(dest.glob("*.part"))
 
 
-def test_fetch_model_rejects_oversized_body(tmp_path):
-    source = _source(tmp_path, {"a.bin": b"hello world plus more"})
-    spec = (model_store.ModelFile("a.bin", 11, hashlib.sha256(b"hello world").hexdigest()),)
-    dest = tmp_path / "dest"
+def test_fetch_rejects_an_oversized_download(tmp_path):
+    archive = _archive(tmp_path)
     with pytest.raises(model_store.ModelFetchError) as excinfo:
-        model_store.fetch_model(dest, files=spec, base_url=f"file://{source}")
+        _fetch(tmp_path, archive, archive_size=10)
     assert "more than the expected" in str(excinfo.value)
-    assert not (dest / "a.bin").exists()
 
 
-def test_fetch_model_reports_missing_source(tmp_path):
+def test_fetch_rejects_a_file_that_does_not_match_its_pin(tmp_path):
+    archive = _archive(tmp_path, files={"a.bin": b"hello WORLD", "b.txt": b"abcd"})
     dest = tmp_path / "dest"
     with pytest.raises(model_store.ModelFetchError) as excinfo:
-        model_store.fetch_model(dest, files=SPECS, base_url=f"file://{tmp_path / 'absent'}")
+        _fetch(tmp_path, archive, dest=dest)
     assert "a.bin" in str(excinfo.value)
+    assert not (dest / "a.bin").exists() and not (dest / "b.txt").exists()
 
 
-def test_fetch_model_replaces_a_corrupt_existing_file(tmp_path):
-    source = _source(tmp_path, {"a.bin": b"hello world"})
-    dest = tmp_path / "dest"
-    _sparse(dest / "a.bin", 3)
-    model_store.fetch_model(dest, files=SPECS[:1], base_url=f"file://{source}")
-    assert (dest / "a.bin").read_bytes() == b"hello world"
+def test_fetch_reports_a_file_missing_from_the_archive(tmp_path):
+    archive = _archive(tmp_path, files={"a.bin": b"hello world"})
+    with pytest.raises(model_store.ModelFetchError) as excinfo:
+        _fetch(tmp_path, archive)
+    assert "b.txt: not in the archive" in str(excinfo.value)
+
+
+def test_fetch_reports_an_unreachable_url(tmp_path):
+    with pytest.raises(model_store.ModelFetchError):
+        model_store.fetch_model(tmp_path / "dest", files=SPECS, url=(tmp_path / "absent").as_uri())
+
+
+def test_fetch_ignores_path_tricks_in_the_archive(tmp_path):
+    archive = _archive(tmp_path, extra={"../../evil.txt": b"x"})
+    _fetch(tmp_path, archive)
+    assert not (tmp_path.parent / "evil.txt").exists()
 
 
 def test_user_model_dir_follows_xdg_data_home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    assert model_store.user_model_dir() == tmp_path / "parakeet-cage" / "models" / "parakeet-redux"
+    assert model_store.user_model_dir() == tmp_path / "parakeet-cage" / "models" / model_store.MODEL_DIR_NAME
 
 
-def test_hf_cache_dir_uses_the_pinned_revision(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    path = model_store.hf_cache_dir()
-    assert "models--moondream--parakeet-redux" in str(path)
-    assert path.name == model_store.MODEL_REVISION
+def test_pinned_manifest_matches_the_release():
+    names = [spec.name for spec in model_store.MODEL_FILES]
+    assert names[:4] == ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"]
+    assert model_store.ARCHIVE_URL.endswith(f"{model_store.MODEL_NAME}.tar.bz2")
+    assert len(model_store.ARCHIVE_SHA256) == 64

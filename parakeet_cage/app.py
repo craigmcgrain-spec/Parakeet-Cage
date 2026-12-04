@@ -16,7 +16,8 @@ from parakeet_cage.config import Config, load_config, save_config
 from parakeet_cage.dictionary_ui import DictionaryWindow, open_dictionary_window
 from parakeet_cage.hotkey import AppState, HotkeyListener, StateMachine
 from parakeet_cage.postprocess import Change, build_pipeline, default_auto_path
-from parakeet_cage.transcriber import Transcriber, default_search_paths, resolve_local_model_path
+from parakeet_cage.lexicon import RARITY_TOKENIZER
+from parakeet_cage.transcriber import Transcriber, default_search_paths
 from parakeet_cage.tray import TrayManager
 from parakeet_cage.ui import SettingsWindow
 
@@ -34,7 +35,7 @@ class Application:
         self.config_path = config_path
         self.config = config or load_config(self.config_path)
 
-        self.recorder = AudioRecorder()
+        self.recorder = recorder_for(self.config)
         self.transcriber = Transcriber()
         self.pipeline = build_pipeline(self.config.text, tokenizer_path=self._tokenizer_path())
         self._last_change: Optional[Change] = None
@@ -75,17 +76,19 @@ class Application:
     def _on_stop_record(self) -> None:
         logger.info("[APP] Record hotkey released -> Switching to TRANSCRIBING (Amber)")
         self.tray.update_state(AppState.TRANSCRIBING)
-        audio_data = self.recorder.stop()
 
         def transcribe_job():
             try:
+                # stop() keeps recording for the configured tail, so it runs here and
+                # not on the hotkey thread.
+                audio_data = self.recorder.stop()
                 if not self.transcriber.ready:
                     logger.warning("[APP] Transcriber engine not loaded yet!")
-                elif not audio_data:
+                elif audio_data is None or len(audio_data) == 0:
                     logger.warning("[APP] No audio data was recorded.")
                 else:
-                    logger.info("[APP] Running local speech inference on %d bytes of audio...", len(audio_data))
-                    text = self.transcriber.transcribe(audio_data)
+                    logger.info("[APP] Running local speech inference on %d samples...", len(audio_data))
+                    text = self.transcriber.transcribe(audio_data, hotwords=self._hotwords())
                     logger.info("[APP] Model transcription result: '%s'", text)
                     if text:
                         paste_text(self._postprocess(text))
@@ -97,6 +100,16 @@ class Application:
                 self.tray.update_state(AppState.IDLE)
 
         threading.Thread(target=transcribe_job, daemon=True).start()
+
+    def _hotwords(self) -> list:
+        """Dictionary words to bias the decoder toward; never fails dictation."""
+        if not self.config.hotwords:
+            return []
+        try:
+            return self.pipeline.hotwords()
+        except Exception as e:
+            logger.warning("[APP] Could not collect hotwords: %s", e)
+            return []
 
     def _postprocess(self, text: str) -> str:
         """Spoken punctuation + personal dictionary. Never breaks dictation."""
@@ -141,6 +154,7 @@ class Application:
             self.config = new_cfg
             save_config(new_cfg, self.config_path)
             self.hotkeys.update_hotkeys(new_cfg.record_hotkey, new_cfg.quit_hotkey)
+            threading.Thread(target=self.recorder.open, args=(new_cfg.audio_device,), daemon=True).start()
             logger.info("Saved configuration and updated hotkeys.")
 
         win = SettingsWindow(self.config, on_save=on_save)
@@ -165,6 +179,9 @@ class Application:
                 self.transcriber.load(
                     model_path=self.config.speech_model,
                     device=self.config.device,
+                    num_threads=self.config.num_threads,
+                    hotwords=self.config.hotwords,
+                    hotwords_score=self.config.hotwords_score,
                 )
                 logger.info("Parakeet ASR engine is ready.")
             except Exception as e:
@@ -172,24 +189,37 @@ class Application:
 
         threading.Thread(target=load_model, daemon=True).start()
 
-        # 3. Start tray on main loop
+        # 3. Open the microphone now so the pre-roll buffer is warm for the first press.
+        threading.Thread(target=self.recorder.open, args=(self.config.audio_device,), daemon=True).start()
+
+        # 4. Start tray on main loop
         self.tray.run()
 
     def quit(self) -> None:
         """Graceful shutdown."""
         logger.info("Shutting down Parakeet Cage...")
         self.hotkeys.stop()
+        try:
+            self.recorder.close()
+        except Exception:
+            pass
         self.tray.stop()
         sys.exit(0)
 
 
+def recorder_for(config: Config) -> AudioRecorder:
+    """An AudioRecorder set up from the [audio] section."""
+    return AudioRecorder(
+        preroll_s=max(0, config.audio_preroll_ms) / 1000.0,
+        tail_s=max(0, config.audio_tail_ms) / 1000.0,
+        keep_open=config.audio_keep_open,
+        normalize=config.audio_normalize,
+    )
+
+
 def tokenizer_path_for(config: Config) -> Optional[Path]:
-    """The model's tokenizer file, used to tell known words from misheard ones."""
-    try:
-        return resolve_local_model_path(config.speech_model) / "tokenizer.json"
-    except Exception as e:
-        logger.debug("No local model directory for tokenizer lookup: %s", e)
-        return None
+    """The subword tokenizer used to tell known words from misheard ones."""
+    return RARITY_TOKENIZER if RARITY_TOKENIZER.is_file() else None
 
 
 def format_pending(queue_path: Path) -> str:
@@ -230,8 +260,9 @@ def fetch_model_cli() -> int:
             return 0
 
     dest = model_store.user_model_dir()
-    print(f"Parakeet Redux {model_store.MODEL_REVISION[:7]} -> {dest}")
-    print(f"  ~178 MB from {model_store.MODEL_REPO}, sha256-verified per file.")
+    print(f"{model_store.MODEL_DESCRIPTION} -> {dest}")
+    print(f"  ~{model_store.DOWNLOAD_MB} MB from {model_store.ARCHIVE_URL}")
+    print("  The archive and every extracted file are sha256-verified.")
     try:
         model_store.fetch_model(dest, on_progress=model_store.print_progress)
     except model_store.ModelFetchError as exc:
@@ -266,12 +297,30 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--fetch-model",
         action="store_true",
-        help="download the pinned Parakeet Redux weights (~178 MB) into your data dir, then exit",
+        help="download the pinned speech model into your data dir, then exit",
+    )
+    parser.add_argument(
+        "--bench",
+        metavar="DIR",
+        help="score accuracy on your recorded samples in DIR (see --bench-record), then exit",
+    )
+    parser.add_argument(
+        "--bench-record",
+        metavar="DIR",
+        help="record benchmark samples into DIR from a list of phrases, then exit",
     )
     args = parser.parse_args(argv)
 
     if args.fetch_model:
         sys.exit(fetch_model_cli())
+
+    if args.bench or args.bench_record:
+        from parakeet_cage import benchmark
+
+        config = load_config(DEFAULT_CONFIG_PATH)
+        if args.bench_record:
+            sys.exit(benchmark.record_cli(Path(args.bench_record), config))
+        sys.exit(benchmark.run_cli(Path(args.bench), config))
 
     if args.pending:
         config = load_config(DEFAULT_CONFIG_PATH)

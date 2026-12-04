@@ -1,12 +1,12 @@
 """Personal dictionary: teach the app the words this engine reliably mishears.
 
-Measured on Parakeet Redux (see CHANGELOG 1.2.0): rare personal vocabulary fails even
+Measured on Parakeet (see CHANGELOG 1.2.0): rare personal vocabulary fails even
 with clean audio, and the errors are *phonetic* near-misses whose edit distance can
 look large -- "kestrel" is heard as "Castrell", "Parakeet" as "Parakita".
 
-Decoder-side hints are impossible for this model: the runtime answers
-``"Parakeet TDT does not support an initial prompt"`` and rejects unknown options such
-as ``hotwords``, so a dictionary can only act on the transcribed text.
+Since 2.0 the dictionary's words are also passed to the decoder as hotwords (see
+``transcriber``), so many of these are now recognised outright. This module is the
+second line of defence: it acts on the transcribed text.
 
 Tiers (semi-confident matches are applied only to words the model does not know):
 
@@ -16,7 +16,8 @@ Tiers (semi-confident matches are applied only to words the model does not know)
     candidate a looser match (one skeleton edit away) or a match blocked by the rarity
               guard                                        -> queued for review, text untouched
 
-The rarity signal is the model's own tokenizer: ordinary words it knows cost one or two
+The rarity signal is a subword tokenizer (shipped as ``data/rarity-tokenizer.json``, the
+8192-piece vocabulary of the Parakeet model the guard was calibrated on): ordinary words cost one or two
 subword pieces ("our" 1, "socket" 2) while misheard rare words are spelled out
 ("castrell" 4, "parakita" 3). That is why "our -> OAuth" is queued instead of applied.
 Skeleton *equality* is required for the same reason: "castle" is one skeleton edit from
@@ -89,7 +90,10 @@ class Result:
 PieceCost = Callable[[str], int]
 
 
-def piece_counter_for(tokenizer_path: Path) -> Optional[PieceCost]:
+RARITY_TOKENIZER = Path(__file__).resolve().parent / "data" / "rarity-tokenizer.json"
+
+
+def piece_counter_for(tokenizer_path: Path = RARITY_TOKENIZER) -> Optional[PieceCost]:
     """Subword-piece counter for a model tokenizer, or None when it cannot be loaded.
 
     None disables the fuzzy tiers: with no way to tell a known word from a misheard one,

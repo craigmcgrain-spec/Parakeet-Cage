@@ -4,6 +4,12 @@ Started by `./install.sh` inside a git clone, and afterwards available as the
 `parakeet-cage-install` console script. Standard library plus
 `parakeet_cage.model_store` only: it must run in a fresh clone, before any
 dependency (or this package) has been installed.
+
+The app goes into its own virtual environment (`~/.local/share/parakeet-cage/venv`)
+created from the system `python3` with `--system-site-packages`, so PyGObject and
+dbus-python still come from the distribution. A venv records the interpreter it was
+built for: when the distribution moves to a new Python (Fedora 44 -> 45 moved from
+3.14 to 3.15), re-running the installer notices and rebuilds it.
 """
 
 from __future__ import annotations
@@ -17,7 +23,6 @@ import platform
 import shutil
 import subprocess
 import sys
-import sysconfig
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 from parakeet_cage import desktop, model_store
@@ -28,13 +33,16 @@ PYTHON_MIN = (3, 11)
 # Distro packages for the bits pip cannot provide: GTK/PyGObject and dbus-python
 # are compiled against the system interpreter. Keyed by /etc/os-release ID.
 SYSTEM_PACKAGES = {
-    "fedora": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard"),
-    "rhel": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard"),
-    "centos": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard"),
-    "debian": ("sudo", "apt-get", "install", "python3-gi", "gir1.2-gtk-3.0", "python3-dbus", "wl-clipboard"),
-    "ubuntu": ("sudo", "apt-get", "install", "python3-gi", "gir1.2-gtk-3.0", "python3-dbus", "wl-clipboard"),
-    "arch": ("sudo", "pacman", "-S", "--needed", "python-gobject", "gtk3", "python-dbus", "wl-clipboard"),
-    "manjaro": ("sudo", "pacman", "-S", "--needed", "python-gobject", "gtk3", "python-dbus", "wl-clipboard"),
+    "fedora": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard", "portaudio"),
+    "rhel": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard", "portaudio"),
+    "centos": ("sudo", "dnf", "install", "python3-gobject", "gtk3", "dbus-python", "wl-clipboard", "portaudio"),
+    "debian": ("sudo", "apt-get", "install", "python3-gi", "gir1.2-gtk-3.0", "python3-dbus", "python3-venv",
+               "wl-clipboard", "libportaudio2"),
+    "ubuntu": ("sudo", "apt-get", "install", "python3-gi", "gir1.2-gtk-3.0", "python3-dbus", "python3-venv",
+               "wl-clipboard", "libportaudio2"),
+    "arch": ("sudo", "pacman", "-S", "--needed", "python-gobject", "gtk3", "python-dbus", "wl-clipboard", "portaudio"),
+    "manjaro": ("sudo", "pacman", "-S", "--needed", "python-gobject", "gtk3", "python-dbus", "wl-clipboard",
+                "portaudio"),
 }
 
 
@@ -73,6 +81,12 @@ def system_package_command() -> Optional[Tuple[str, ...]]:
     return SYSTEM_PACKAGES.get(distro_id())
 
 
+def _library_available(name: str) -> bool:
+    import ctypes.util
+
+    return ctypes.util.find_library(name) is not None
+
+
 def _portal_keyboard_available(run: Callable[..., Any]) -> bool:
     if shutil.which("busctl") is None:
         return False
@@ -95,13 +109,11 @@ def collect_requirements(run: Callable[..., Any] = subprocess.run) -> List[Requi
     return [
         Requirement("Python", python_ok, platform.python_version(), required=True),
         Requirement("pip", _module_available("pip"), "python3 -m pip", required=True),
-        Requirement("git", shutil.which("git") is not None, "git clone support"),
         Requirement(
-            "git-lfs",
-            shutil.which("git-lfs") is not None,
-            "optional: lets the clone carry the weights itself",
-            required=False,
+            "venv", _module_available("venv") and _module_available("ensurepip"),
+            "python3 -m venv (python3-venv on Debian/Ubuntu)", system=True, required=True,
         ),
+        Requirement("git", shutil.which("git") is not None, "git clone support"),
         Requirement(
             "PyGObject (GTK 3)", _module_available("gi"),
             "python3-gobject - tray icon and settings dialog",
@@ -113,13 +125,9 @@ def collect_requirements(run: Callable[..., Any] = subprocess.run) -> List[Requi
             system=True,
         ),
         Requirement(
-            "sounddevice", _module_available("sounddevice"),
-            "pip dependency - microphone capture",
-        ),
-        Requirement(
-            "pynput (X11 fallback)", _module_available("pynput"),
-            "optional extra, needs python3-devel + gcc to build: pip install --user -e '.[x11]'",
-            required=False,
+            "PortAudio", _library_available("portaudio"),
+            "portaudio - microphone capture",
+            system=True,
         ),
         Requirement(
             "wl-clipboard", shutil.which("wl-copy") is not None,
@@ -141,18 +149,46 @@ def collect_requirements(run: Callable[..., Any] = subprocess.run) -> List[Requi
     ]
 
 
+def venv_dir() -> Path:
+    """The app's own virtual environment."""
+    return model_store.data_dir() / "venv"
+
+
+def venv_python(venv: Optional[Path] = None) -> Path:
+    return (venv or venv_dir()) / "bin" / "python"
+
+
+def venv_version(venv: Path) -> Optional[str]:
+    """`major.minor` of the interpreter a venv was built for, from its pyvenv.cfg."""
+    try:
+        for line in (venv / "pyvenv.cfg").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() in ("version", "version_info"):
+                return ".".join(value.strip().split(".")[:2])
+    except OSError:
+        return None
+    return None
+
+
+def current_version() -> str:
+    return f"{sys.version_info[0]}.{sys.version_info[1]}"
+
+
+def user_bin_dir() -> Path:
+    return Path.home() / ".local" / "bin"
+
+
+SCRIPTS = ("parakeet-cage", "parakeet-cage-install")
+
+
 def console_script_path() -> Optional[Path]:
-    """Where `pip install --user` put the `parakeet-cage` script, if anywhere.
+    """The `parakeet-cage` script inside the app's venv, if it is installed.
 
     A GUI session's PATH need not contain ~/.local/bin, which is why the menu
     entry gets the absolute path rather than the bare command name.
     """
-    try:
-        scripts = Path(sysconfig.get_path("scripts", "posix_user"))
-    except (KeyError, TypeError):
-        scripts = None
-    candidate = scripts / "parakeet-cage" if scripts else None
-    if candidate and candidate.is_file():
+    candidate = venv_dir() / "bin" / "parakeet-cage"
+    if candidate.is_file():
         return candidate
     found = shutil.which("parakeet-cage")
     return Path(found) if found else None
@@ -208,7 +244,7 @@ class Installer:
         return answered in ("y", "yes")
 
     def model_skip_note(self) -> None:
-        self.log("  Skipped. Parakeet Cage needs the weights to transcribe; install them later:")
+        self.log("  Skipped. Parakeet Cage needs the speech model to transcribe; install it later:")
         for line in model_store.WEIGHTS_HINT.splitlines():
             self.log("  " + line.strip())
 
@@ -244,29 +280,75 @@ class Installer:
                 self.log("\n  Install these with your distribution's package manager:")
                 self.log("    PyGObject (GTK 3), python3-dbus, wl-clipboard")
 
-        essential = {"Python", "pip"}
+        essential = {"Python", "pip", "venv"}
         if any(not r.ok and r.label in essential for r in requirements):
-            self.log("  Python >= 3.11 with pip is required; install it and re-run.")
+            self.log("  Python >= 3.11 with pip and venv is required; install it and re-run.")
             return 1
         return 0
+
+    def ensure_venv(self) -> int:
+        """Create the venv, or rebuild it when it belongs to another Python version."""
+        venv = venv_dir()
+        built_for = venv_version(venv)
+        if built_for is not None and built_for != current_version():
+            self.log(f"  {venv} was built for Python {built_for}; this is {current_version()}. Rebuilding it.")
+            shutil.rmtree(venv)
+            built_for = None
+        if built_for is not None and venv_python(venv).exists():
+            self.log(f"  Using {venv} (Python {built_for})")
+            return 0
+        venv.parent.mkdir(parents=True, exist_ok=True)
+        command = [sys.executable, "-m", "venv", "--system-site-packages", str(venv)]
+        self.log("  " + " ".join(command))
+        if self.run(command).returncode != 0:
+            self.log("\n  Could not create the virtual environment. On Debian/Ubuntu: sudo apt install python3-venv")
+            return 1
+        return 0
+
+    def link_scripts(self) -> None:
+        """Point ~/.local/bin at the venv's scripts so 'parakeet-cage' works in a terminal.
+
+        Replaces only our own scripts: symlinks into an old venv, or the scripts an
+        older `pip install --user` wrote (which run whatever `python3` is now).
+        """
+        bindir = user_bin_dir()
+        bindir.mkdir(parents=True, exist_ok=True)
+        for name in SCRIPTS:
+            target = venv_dir() / "bin" / name
+            link = bindir / name
+            if not target.exists():
+                continue
+            if link.is_symlink() or link.exists():
+                ours = link.is_symlink()
+                if not ours:
+                    try:
+                        ours = "parakeet_cage" in link.read_text(encoding="utf-8", errors="replace")[:2000]
+                    except OSError:
+                        ours = False
+                if not ours:
+                    self.log(f"  Left {link} alone (not ours); run {target} directly.")
+                    continue
+                link.unlink()
+            link.symlink_to(target)
+        if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
+            self.log(f"\n  Note: {bindir} is not on PATH, so 'parakeet-cage' will not be found:")
+            self.log(f'    export PATH="{bindir}:$PATH"')
 
     def install_app(self) -> int:
         if self.skip_app:
             self.log("\nApp install: skipped (--skip-app)")
             return 0
-        self.log("\nApp install: pip install --user -e")
-        command = [sys.executable, "-m", "pip", "install", "--user", "-e", str(self.repo_root)]
+        self.log(f"\nApp install: virtual environment in {venv_dir()}")
+        if self.ensure_venv():
+            return 1
+        command = [str(venv_python()), "-m", "pip", "install", "--upgrade", "-e", str(self.repo_root)]
         self.log("  " + " ".join(command))
         if self.run(command).returncode != 0:
             self.log("\n  pip failed. Re-run by hand to see the error:")
             self.log("    " + " ".join(command))
-            self.log("  'externally-managed-environment' -> use a virtualenv or pipx instead.")
             self.log("  A dependency that fails to compile -> install python3-devel and gcc.")
             return 1
-        bindir = Path.home() / ".local" / "bin"
-        if str(bindir) not in os.environ.get("PATH", "").split(os.pathsep):
-            self.log(f"\n  Note: {bindir} is not on PATH, so 'parakeet-cage' will not be found:")
-            self.log(f'    export PATH="{bindir}:$PATH"')
+        self.link_scripts()
         return 0
 
     def install_launcher(self) -> int:
@@ -303,7 +385,7 @@ class Installer:
         return 0
 
     def install_model(self) -> int:
-        self.log("\nModel weights: Parakeet Redux by Moondream (CC-BY-4.0, ~178 MB)")
+        self.log(f"\nSpeech model: {model_store.MODEL_DESCRIPTION} (CC-BY-4.0)")
         in_clone = self.repo_root / "models" / model_store.MODEL_DIR_NAME
         for candidate, where in ((in_clone, "clone"), (model_store.user_model_dir(), "user data")):
             check = model_store.check_weights(candidate)
@@ -311,22 +393,18 @@ class Installer:
                 self.log(f"  Already installed ({where}): {check.detail}")
                 return 0
 
-        clone_check = model_store.check_weights(in_clone)
-        if clone_check.status == model_store.POINTER:
-            self.log(f"  {clone_check.detail}")
-
         if self.skip_model:
             self.model_skip_note()
             return 0
         if not self.ask(
-            "Download the Parakeet Redux weights now"
-            " (~178 MB, one time, sha256-verified, from huggingface.co)?"
+            f"Download the speech model now (~{model_store.DOWNLOAD_MB} MB, one time,"
+            f" ~{model_store.INSTALLED_MB} MB on disk, sha256-verified, from github.com)?"
         ):
             self.model_skip_note()
             return 0
 
         dest = model_store.user_model_dir()
-        self.log(f"  Fetching {model_store.MODEL_REPO}@{model_store.MODEL_REVISION[:7]}")
+        self.log(f"  Fetching {model_store.ARCHIVE_URL}")
         self.log(f"  into {dest}")
         try:
             self.fetch(dest, on_progress=model_store.print_progress)
@@ -356,18 +434,22 @@ class Installer:
         self.log("  Hold F9 in any text field, speak, release; the text appears at the cursor.")
         self.log("  Tray icon: green idle, red recording, amber transcribing.")
         self.log("  parakeet-cage --dictionary   manage your word list")
-        self.log("  The app reads the weights from disk and makes no network calls while running.")
+        self.log("  parakeet-cage --bench-record ~/parakeet-bench   measure accuracy on your voice")
+        self.log("  The app reads the model from disk and makes no network calls while running.")
+        old = model_store.data_dir() / "models" / "parakeet-redux"
+        if old.is_dir():
+            self.log(f"  The old Parakeet Redux weights are no longer used; free ~178 MB with: rm -r '{old}'")
         return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="parakeet-cage-install",
-        description="Install Parakeet Cage from a git clone, optionally downloading the model.",
+        description="Install Parakeet Cage from a git clone, optionally downloading the speech model.",
     )
     parser.add_argument("--yes", "-y", action="store_true", help="non-interactive: accept the model download")
-    parser.add_argument("--no-model", action="store_true", help="install the app only; never download weights")
-    parser.add_argument("--skip-app", action="store_true", help="skip pip; install the launcher and weights only")
+    parser.add_argument("--no-model", action="store_true", help="install the app only; never download the model")
+    parser.add_argument("--skip-app", action="store_true", help="skip the venv; install the launcher and model only")
     parser.add_argument("--no-desktop", action="store_true", help="do not install the application menu entry")
     args = parser.parse_args(argv)
     if args.yes and args.no_model:

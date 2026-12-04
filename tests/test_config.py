@@ -10,8 +10,27 @@ def test_load_config_returns_defaults():
     cfg = load_config(Path("/nonexistent/config.toml"))
     assert cfg.record_hotkey == "f9"
     assert cfg.quit_hotkey == "ctrl+shift+q"
-    assert cfg.speech_model == "models/parakeet-redux"
+    assert cfg.speech_model == ""
     assert cfg.audio_device == ""
+    assert cfg.hotwords is True and cfg.audio_keep_open is True
+    assert cfg.audio_preroll_ms == 400 and cfg.audio_tail_ms == 250
+
+
+def test_legacy_redux_model_path_means_the_default(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[model]\npath = "models/parakeet-redux"\ndevice = "cpu"\n', encoding="utf-8")
+    assert load_config(path).speech_model == ""
+
+
+def test_model_and_audio_options_roundtrip(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = Config(num_threads=2, hotwords=False, hotwords_score=2.5, audio_keep_open=False,
+                 audio_preroll_ms=300, audio_tail_ms=100, audio_normalize=False)
+    save_config(cfg, path)
+    loaded = load_config(path)
+    assert (loaded.num_threads, loaded.hotwords, loaded.hotwords_score) == (2, False, 2.5)
+    assert (loaded.audio_keep_open, loaded.audio_preroll_ms, loaded.audio_tail_ms, loaded.audio_normalize) == (
+        False, 300, 100, False)
 
 
 def test_save_then_load_roundtrip():

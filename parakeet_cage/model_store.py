@@ -1,9 +1,14 @@
-"""Pinned Parakeet Redux weights: verification, location and one-shot download.
+"""Pinned speech model: verification, location and one-shot download.
 
-The application never fetches anything while running. This module is imported by
-the CLI installer (`parakeet_cage.install`) and by `parakeet-cage --fetch-model`;
-`transcriber.resolve_local_model_path` reuses the same predicates so a git-lfs
-pointer or a truncated file can never be mistaken for usable weights.
+The model is NVIDIA's Parakeet TDT 0.6b v2 (English), exported to ONNX and
+quantised to int8 by the sherpa-onnx project. It is published as one
+``.tar.bz2`` release asset; the installer and ``parakeet-cage --fetch-model``
+download exactly that archive, check its size and sha256, extract only the
+files listed below, and check each of those again before moving it into place.
+
+The application never fetches anything while running. ``transcriber`` reuses
+:func:`check_weights` so a truncated or half-extracted directory can never be
+mistaken for a usable model.
 """
 
 from __future__ import annotations
@@ -11,47 +16,51 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+import shutil
+import tarfile
+import tempfile
 from typing import Callable, NamedTuple, Optional, Sequence, Tuple
 import urllib.error
 import urllib.request
 
 
-MODEL_REPO = "moondream/parakeet-redux"
-# Pinned revision: the weights this version of the app was tested against. The
-# installer and --fetch-model download exactly this revision, and verify every
-# size and sha256 below before the files are moved into place.
-MODEL_REVISION = "2bf128600aac4b16946f7ed8372e56117fe5e23b"
-MODEL_DIR_NAME = "parakeet-redux"
-DEFAULT_BASE_URL = f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REVISION}"
+MODEL_NAME = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8"
+MODEL_DIR_NAME = MODEL_NAME
+MODEL_DESCRIPTION = "NVIDIA Parakeet TDT 0.6b v2 (English, int8 ONNX via sherpa-onnx)"
+ARCHIVE_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
+    f"{MODEL_NAME}.tar.bz2"
+)
+ARCHIVE_SIZE = 482440461
+ARCHIVE_SHA256 = "6fc4426b54aa549a0019b8a75b8dea59164e71790a37ac56a045ad57f915f714"
+DOWNLOAD_MB = round(ARCHIVE_SIZE / 1e6)
+INSTALLED_MB = 661
 
-OK, MISSING, POINTER, CORRUPT = "ok", "missing", "pointer", "corrupt"
+OK, MISSING, CORRUPT = "ok", "missing", "corrupt"
 
-_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
-_POINTER_PROBE = 128
-
-# Printed when the weights are absent: every sanctioned way to get them.
+# Printed when the model is absent: every sanctioned way to get it.
 WEIGHTS_HINT = (
-    "Install the weights once with any of:\n"
+    "Install the speech model once with either of:\n"
     "  ./install.sh                        (from a git clone; it asks first)\n"
-    "  git lfs install && git lfs pull     (if git-lfs is installed)\n"
-    "  parakeet-cage --fetch-model         (~178 MB download, sha256-verified)"
+    f"  parakeet-cage --fetch-model         (~{DOWNLOAD_MB} MB download, sha256-verified)"
 )
 
 
 class ModelFile(NamedTuple):
-    """One file of the pinned revision: name, exact size in bytes, sha256."""
+    """One file of the pinned model: name, exact size in bytes, sha256."""
 
     name: str
     size: int
     sha256: str
 
 
-# sha256 of each file at MODEL_REVISION; identical to the copies tracked in git.
 MODEL_FILES: Tuple[ModelFile, ...] = (
-    ModelFile("config.json", 12988, "503c653b2e3bb788adbcb04f5abdee532d958686564081baeed133ff10143f6e"),
-    ModelFile("model.safetensors", 177774490, "78ec25733ee0d0c1586d1346fc86db9d0c2e436e3a8ab1d32a82d1bb8f848d21"),
-    ModelFile("ternary.json", 57970, "1221c6d3ce901ffe09c089da758a8db8b76189f80cff41c5afc244fc61e2051d"),
-    ModelFile("tokenizer.json", 1159960, "bd321b096832a3f270bd3b2a88823957920f1a5c5ada71114a26ea729d0cbe91"),
+    ModelFile("encoder.int8.onnx", 652282309, "92a10bd9c23936ea0566c29f963bc57c2a5df4261b6a8921c39abea66557ca8b"),
+    ModelFile("decoder.int8.onnx", 7257753, "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"),
+    ModelFile("joiner.int8.onnx", 1739080, "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"),
+    ModelFile("tokens.txt", 9384, "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"),
+    # The model card: license (CC-BY-4.0) and attribution travel with the weights.
+    ModelFile("README.md", 4736, "4843729c2dda1634a44fbca7be2d01dc69c4c1ccc7cbd76d9c72435a236cb513"),
 )
 
 
@@ -60,7 +69,7 @@ class ModelFetchError(RuntimeError):
 
 
 class Check(NamedTuple):
-    """Verdict for one candidate weights directory."""
+    """Verdict for one candidate model directory."""
 
     status: str
     detail: str
@@ -70,40 +79,23 @@ class Check(NamedTuple):
         return self.status == OK
 
 
-def user_model_dir() -> Path:
-    """Where --fetch-model installs: search path #2, valid for every install mode."""
+def data_dir() -> Path:
+    """`$XDG_DATA_HOME/parakeet-cage`, the per-user home of the model and the venv."""
     root = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
-    return Path(root) / "parakeet-cage" / "models" / MODEL_DIR_NAME
+    return Path(root) / "parakeet-cage"
 
 
-def hf_cache_dir() -> Path:
-    """A pre-existing HuggingFace snapshot, if the user had one before this app."""
-    hub = Path.home() / ".cache" / "huggingface" / "hub"
-    return hub / f"models--{MODEL_REPO.replace('/', '--')}" / "snapshots" / MODEL_REVISION
+def user_model_dir() -> Path:
+    """Where --fetch-model and the installer put the model."""
+    return data_dir() / "models" / MODEL_DIR_NAME
 
 
-def is_lfs_pointer(path) -> bool:
-    """True when `path` holds a git-lfs pointer stub instead of the real file."""
-    try:
-        with open(path, "rb") as fh:
-            return fh.read(_POINTER_PROBE).startswith(_LFS_POINTER_PREFIX)
-    except OSError:
-        return False
-
-
-def _size_ok(path: Path, spec: ModelFile) -> bool:
-    try:
-        return path.is_file() and path.stat().st_size == spec.size
-    except OSError:
-        return False
-
-
-def check_weights(directory) -> Check:
-    """Classify a weights directory by size only; hashing happens on download."""
+def check_weights(directory, files: Sequence[ModelFile] = MODEL_FILES) -> Check:
+    """Classify a model directory by file size only; hashing happens on download."""
     directory = Path(directory)
     if not directory.is_dir():
         return Check(MISSING, f"{directory}: no such directory")
-    for spec in MODEL_FILES:
+    for spec in files:
         path = directory / spec.name
         if not path.is_file():
             return Check(MISSING, f"{path}: missing")
@@ -111,16 +103,9 @@ def check_weights(directory) -> Check:
             size = path.stat().st_size
         except OSError as exc:
             return Check(CORRUPT, f"{path}: unreadable ({exc})")
-        if size == spec.size:
-            continue
-        if is_lfs_pointer(path):
-            return Check(
-                POINTER,
-                f"{path}: git-lfs pointer ({size} B), not the weights"
-                " - run 'git lfs install && git lfs pull' in the clone",
-            )
-        return Check(CORRUPT, f"{path}: {size} B, expected {spec.size} B")
-    return Check(OK, f"{directory}: {MODEL_REPO}@{MODEL_REVISION[:7]}")
+        if size != spec.size:
+            return Check(CORRUPT, f"{path}: {size} B, expected {spec.size} B")
+    return Check(OK, f"{directory}: {MODEL_NAME}")
 
 
 def weights_status(directory) -> str:
@@ -129,46 +114,65 @@ def weights_status(directory) -> str:
 
 
 def print_progress(name: str, written: int, total: int) -> None:
-    """Progress callback for `fetch_model`: one rewriting line per file."""
+    """Progress callback for `fetch_model`: one rewriting line."""
     percent = 100.0 * written / total if total else 100.0
     print(
-        f"    {name:<20} {percent:5.1f}%  {written / 1e6:6.1f}/{total / 1e6:.1f} MB",
+        f"    {name:<24} {percent:5.1f}%  {written / 1e6:6.1f}/{total / 1e6:.1f} MB",
         end="\n" if written >= total else "\r",
         flush=True,
     )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(4 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def fetch_model(
     dest,
     *,
     files: Sequence[ModelFile] = MODEL_FILES,
-    base_url: str = DEFAULT_BASE_URL,
+    url: str = ARCHIVE_URL,
+    archive_size: int = ARCHIVE_SIZE,
+    archive_sha256: str = ARCHIVE_SHA256,
+    member_prefix: str = MODEL_NAME,
     opener: Optional[Callable[..., object]] = None,
     on_progress: Optional[Callable[[str, int, int], None]] = None,
 ) -> Path:
-    """Install the pinned revision into `dest`, verifying size and sha256 per file.
+    """Install the pinned model into `dest`.
 
-    Files that already match are skipped, so re-running is cheap and an
-    interrupted download resumes at file granularity. Nothing is moved into place
-    until a file has been fully downloaded and verified.
+    A directory that already passes :func:`check_weights` is left alone. Otherwise
+    the archive is downloaded to a temporary file next to `dest`, checked against
+    the pinned size and sha256, and only the listed files are extracted; each one
+    is hashed again before it is moved into place. Nothing partial is ever left in
+    `dest`.
     """
     dest = Path(dest)
+    if check_weights(dest, files).ok:
+        return dest
     dest.mkdir(parents=True, exist_ok=True)
-    for spec in files:
-        target = dest / spec.name
-        if _size_ok(target, spec):
-            continue
-        _download_file(f"{base_url.rstrip('/')}/{spec.name}", target, spec, opener=opener, on_progress=on_progress)
+
+    with tempfile.TemporaryDirectory(prefix=".fetch-", dir=dest.parent) as tmp:
+        archive = Path(tmp) / "model.tar.bz2"
+        _download(url, archive, archive_size, archive_sha256, opener=opener, on_progress=on_progress)
+        staged = Path(tmp) / "files"
+        staged.mkdir()
+        _extract(archive, staged, files, member_prefix)
+        for spec in files:
+            os.replace(staged / spec.name, dest / spec.name)
     return dest
 
 
-def _download_file(url, target: Path, spec: ModelFile, *, opener, on_progress) -> None:
+def _download(url, target: Path, size: int, sha256: str, *, opener, on_progress) -> None:
     opener = opener or urllib.request.urlopen
-    part = target.with_name(target.name + ".part")
     digest = hashlib.sha256()
     written = 0
+    label = url.rsplit("/", 1)[-1]
     try:
-        with opener(url, timeout=60) as response, open(part, "wb") as out:
+        with opener(url, timeout=60) as response, open(target, "wb") as out:
             while True:
                 chunk = response.read(4 << 20)
                 if not chunk:
@@ -176,20 +180,44 @@ def _download_file(url, target: Path, spec: ModelFile, *, opener, on_progress) -
                 out.write(chunk)
                 digest.update(chunk)
                 written += len(chunk)
-                if written > spec.size:
-                    raise ModelFetchError(f"{url}: more than the expected {spec.size} B")
+                if written > size:
+                    raise ModelFetchError(f"{url}: more than the expected {size} B")
                 if on_progress is not None:
-                    on_progress(spec.name, written, spec.size)
+                    on_progress(label, written, size)
     except (OSError, urllib.error.URLError) as exc:
-        part.unlink(missing_ok=True)
         raise ModelFetchError(f"{url}: {exc}") from exc
-    except ModelFetchError:
-        part.unlink(missing_ok=True)
-        raise
-    if written != spec.size or digest.hexdigest() != spec.sha256:
-        part.unlink(missing_ok=True)
+    if written != size or digest.hexdigest() != sha256:
         raise ModelFetchError(
             f"{url}: got {written} B sha256 {digest.hexdigest()[:16]}...;"
-            f" expected {spec.size} B sha256 {spec.sha256[:16]}..."
+            f" expected {size} B sha256 {sha256[:16]}..."
         )
-    os.replace(part, target)
+
+
+def _extract(archive: Path, out_dir: Path, files: Sequence[ModelFile], prefix: str) -> None:
+    """Extract exactly the listed regular files, by name, and verify each one."""
+    wanted = {f"{prefix}/{spec.name}" if prefix else spec.name: spec for spec in files}
+    found = set()
+    try:
+        with tarfile.open(archive, "r:*") as tar:
+            for member in tar:
+                spec = wanted.get(member.name)
+                if spec is None:
+                    continue
+                if not member.isfile():
+                    raise ModelFetchError(f"{member.name}: not a regular file in the archive")
+                source = tar.extractfile(member)
+                if source is None:
+                    raise ModelFetchError(f"{member.name}: unreadable in the archive")
+                with source, open(out_dir / spec.name, "wb") as out:
+                    shutil.copyfileobj(source, out, 4 << 20)
+                found.add(spec.name)
+    except (tarfile.TarError, OSError) as exc:
+        raise ModelFetchError(f"cannot unpack {archive.name}: {exc}") from exc
+
+    for spec in files:
+        if spec.name not in found:
+            raise ModelFetchError(f"{spec.name}: not in the archive")
+        path = out_dir / spec.name
+        actual = path.stat().st_size
+        if actual != spec.size or _sha256_file(path) != spec.sha256:
+            raise ModelFetchError(f"{spec.name}: size or sha256 does not match the pinned model")

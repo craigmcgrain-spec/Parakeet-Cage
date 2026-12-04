@@ -22,6 +22,16 @@ def _weights_in(directory: Path) -> Path:
     return directory
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """Never touch the real ~/.local: the installer writes into HOME and XDG_DATA_HOME."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    return home
+
+
 class Recorder:
     """Fake subprocess.run and fetch, with the calls they received."""
 
@@ -95,11 +105,11 @@ def test_declining_the_download_leaves_instructions(tmp_path, monkeypatch):
     assert recorder.fetches == []
     text = "\n".join(lines)
     assert "parakeet-cage --fetch-model" in text
-    assert "git lfs install && git lfs pull" in text
+    assert "./install.sh" in text
 
 
-def test_weights_already_in_the_clone_are_not_asked_about(tmp_path):
-    _weights_in(tmp_path / "models" / "parakeet-redux")
+def test_model_already_in_the_clone_is_not_asked_about(tmp_path):
+    _weights_in(tmp_path / "models" / model_store.MODEL_DIR_NAME)
     recorder = Recorder()
     installer, lines = _installer(tmp_path, recorder)
     assert installer.run_all() == 0
@@ -107,14 +117,13 @@ def test_weights_already_in_the_clone_are_not_asked_about(tmp_path):
     assert any("Already installed (clone)" in line for line in lines)
 
 
-def test_pointer_weights_in_the_clone_are_named(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
-    directory = _weights_in(tmp_path / "models" / "parakeet-redux")
-    (directory / "model.safetensors").write_text("version https://git-lfs.github.com/spec/v1\n")
+def test_old_redux_weights_are_pointed_out(tmp_path, monkeypatch):
+    old = model_store.data_dir() / "models" / "parakeet-redux"
+    old.mkdir(parents=True)
     recorder = Recorder()
-    installer, lines = _installer(tmp_path, recorder, answers=["n"])
-    installer.run_all()
-    assert any("git-lfs pointer" in line and "git lfs pull" in line for line in lines)
+    installer, lines = _installer(tmp_path, recorder, skip_model=True)
+    assert installer.run_all() == 0
+    assert any("no longer used" in line and str(old) in line for line in lines)
 
 
 def test_skip_model_never_asks_and_never_fetches(tmp_path):
@@ -137,16 +146,59 @@ def test_pip_failure_aborts_before_the_model(tmp_path):
     installer, lines = _installer(tmp_path, recorder, answers=[""])
     assert installer.run_all() == 1
     assert recorder.fetches == []
-    assert any("externally-managed-environment" in line for line in lines)
+    assert any("Could not create the virtual environment" in line for line in lines)
 
 
-def test_app_install_uses_editable_user_pip(tmp_path):
+def test_app_install_builds_a_venv_with_system_packages(tmp_path):
     recorder = Recorder()
     installer, _ = _installer(tmp_path, recorder, answers=["n"])
-    installer.install_app()
+    assert installer.install_app() == 0
+    venv = install.venv_dir()
     assert recorder.commands == [
-        [install.sys.executable, "-m", "pip", "install", "--user", "-e", str(tmp_path)]
+        [install.sys.executable, "-m", "venv", "--system-site-packages", str(venv)],
+        [str(venv / "bin" / "python"), "-m", "pip", "install", "--upgrade", "-e", str(tmp_path)],
     ]
+
+
+def _fake_venv(version: str):
+    venv = install.venv_dir()
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text(f"home = /usr/bin\nversion = {version}.2\n")
+    (venv / "bin" / "python").write_text("")
+    return venv
+
+
+def test_an_existing_venv_for_this_python_is_reused(tmp_path):
+    _fake_venv(install.current_version())
+    recorder = Recorder()
+    installer, _ = _installer(tmp_path, recorder)
+    installer.install_app()
+    assert [cmd[1:3] for cmd in recorder.commands] == [["-m", "pip"]]
+
+
+def test_a_venv_for_an_older_python_is_rebuilt(tmp_path):
+    """Fedora 44 -> 45 moved python3 from 3.14 to 3.15; the old venv must not survive."""
+    venv = _fake_venv("3.1")
+    (venv / "stale").write_text("x")
+    recorder = Recorder()
+    installer, lines = _installer(tmp_path, recorder)
+    installer.install_app()
+    assert not (venv / "stale").exists()
+    assert recorder.commands[0][1:3] == ["-m", "venv"]
+    assert any("Rebuilding" in line for line in lines)
+
+
+def test_scripts_are_linked_and_old_user_pip_scripts_replaced(tmp_path, isolated_home):
+    venv = _fake_venv(install.current_version())
+    (venv / "bin" / "parakeet-cage").write_text("#!venv\n")
+    bindir = isolated_home / ".local" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "parakeet-cage").write_text("#!/usr/bin/python3\nfrom parakeet_cage.app import main\n")
+    (bindir / "parakeet-cage-install").write_text("#!/bin/sh\necho someone else's\n")
+    installer, _ = _installer(tmp_path, Recorder())
+    installer.link_scripts()
+    assert (bindir / "parakeet-cage").resolve() == (venv / "bin" / "parakeet-cage").resolve()
+    assert not (bindir / "parakeet-cage-install").is_symlink()
 
 
 def test_fetch_failure_is_reported_and_not_retried(tmp_path, monkeypatch):
@@ -170,6 +222,7 @@ def test_launcher_writes_a_menu_entry_and_icon(tmp_path, monkeypatch, capsys):
     pytest.importorskip("PIL")
     data_home = tmp_path / "xdg"
     monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setattr(install, "console_script_path", lambda: install.venv_dir() / "bin" / "parakeet-cage")
     recorder = Recorder()
     installer, lines = _installer(tmp_path, recorder, skip_model=True, skip_desktop=False)
     assert installer.run_all() == 0
@@ -234,7 +287,7 @@ def test_preflight_blocks_when_pip_is_absent(tmp_path):
     )
     assert installer.run_all() == 1
     assert recorder.commands == [] and recorder.fetches == []
-    assert any("Python >= 3.11 with pip is required" in line for line in lines)
+    assert any("Python >= 3.11 with pip and venv is required" in line for line in lines)
 
 
 def test_assume_yes_answers_the_question(tmp_path, monkeypatch):
@@ -264,7 +317,7 @@ def test_installer_requires_a_git_clone(tmp_path, monkeypatch):
 
 def test_requirements_report_the_running_system():
     reported = {req.label for req in install.collect_requirements()}
-    assert {"Python", "pip", "git", "git-lfs", "PyGObject (GTK 3)"} <= reported
+    assert {"Python", "pip", "venv", "git", "PyGObject (GTK 3)", "PortAudio"} <= reported
 
 
 def test_fedora_has_a_package_command(monkeypatch):

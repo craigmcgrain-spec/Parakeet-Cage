@@ -2,11 +2,12 @@
 # Build the Parakeet Cage AppImage (see README.md -> AppImage packaging).
 #
 #   ./packaging/build_appimage.sh
-#   PARAKEET_BUNDLE_MODEL=0 ./packaging/build_appimage.sh   # skip the 178 MB weights
+#   PARAKEET_BUNDLE_MODEL=1 ./packaging/build_appimage.sh   # also bundle the ~660 MB model
 #
 # Environment:
-#   PARAKEET_BUNDLE_MODEL  1 (default) bundle the model weights, 0 to omit them
-#   PARAKEET_MODEL_DIR     weights directory (default: <repo>/models/parakeet-redux)
+#   PARAKEET_BUNDLE_MODEL  0 (default) the model comes from the search paths
+#                          (parakeet-cage --fetch-model); 1 bundles it
+#   PARAKEET_MODEL_DIR     model directory (default: the installed per-user copy)
 #   APPIMAGETOOL           appimagetool binary to use (default: appimagetool on PATH,
 #                          downloaded into build/appimage when absent)
 #
@@ -21,8 +22,9 @@ PROJECT_ROOT="$(dirname "${HERE}")"
 BUILD_DIR="${PROJECT_ROOT}/build/appimage"
 APPDIR="${BUILD_DIR}/AppDir"
 DIST_DIR="${PROJECT_ROOT}/dist"
-BUNDLE_MODEL="${PARAKEET_BUNDLE_MODEL:-1}"
-MODEL_SRC="${PARAKEET_MODEL_DIR:-${PROJECT_ROOT}/models/parakeet-redux}"
+BUNDLE_MODEL="${PARAKEET_BUNDLE_MODEL:-0}"
+MODEL_NAME="$(python3 -c "import sys; sys.path.insert(0, '${PROJECT_ROOT}'); from parakeet_cage import model_store; print(model_store.MODEL_DIR_NAME)")"
+MODEL_SRC="${PARAKEET_MODEL_DIR:-$(python3 -c "import sys; sys.path.insert(0, '${PROJECT_ROOT}'); from parakeet_cage import model_store; print(model_store.user_model_dir())")}"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
 
 log() { printf '==> %s\n' "$*"; }
@@ -49,10 +51,10 @@ cp "${PROJECT_ROOT}/LICENSE" "${PROJECT_ROOT}/CREDITS.md" "${APPDIR}/usr/share/d
 
 # --- model weights ----------------------------------------------------------
 # Placed where transcriber.default_search_paths() looks first:
-#   <package parent>/models/parakeet-redux  ==  usr/lib/python/models/parakeet-redux
+#   <package parent>/models/<model>  ==  usr/lib/python/models/<model>
 if [ "${BUNDLE_MODEL}" = "1" ]; then
-  # A git-lfs pointer stub passes a plain existence check and would ship a bundle
-  # that cannot transcribe, so ask the same checker the application uses.
+  # A truncated file passes a plain existence check and would ship a bundle that
+  # cannot transcribe, so ask the same checker the application uses.
   MODEL_CHECK="$(python3 - "${PROJECT_ROOT}" "${MODEL_SRC}" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -69,12 +71,12 @@ PY
   then
     echo "ERROR: no usable model weights in ${MODEL_SRC}" >&2
     echo "       ${MODEL_CHECK}" >&2
-    echo "       run ./install.sh (or 'git lfs pull'), or set PARAKEET_BUNDLE_MODEL=0" >&2
+    echo "       run ./install.sh or 'parakeet-cage --fetch-model', or set PARAKEET_BUNDLE_MODEL=0" >&2
     exit 1
   fi
   log "Bundling model weights from ${MODEL_SRC} (${MODEL_CHECK})"
   mkdir -p "${APPDIR}/usr/lib/python/models"
-  cp -r "${MODEL_SRC}" "${APPDIR}/usr/lib/python/models/parakeet-redux"
+  cp -r "${MODEL_SRC}" "${APPDIR}/usr/lib/python/models/${MODEL_NAME}"
 else
   log "PARAKEET_BUNDLE_MODEL=0 - model weights not bundled"
 fi
@@ -109,8 +111,8 @@ log "Writing AppRun"
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/bin/bash
 # Parakeet Cage AppRun - thin bundle: the host provides python3, PyGObject,
-# dbus-python and the pip dependencies; the application code and the model
-# weights live inside the bundle.
+# dbus-python and the pip dependencies; the application code (and, when built
+# with PARAKEET_BUNDLE_MODEL=1, the speech model) live inside the bundle.
 set -e
 HERE="$(dirname "$(readlink -f "${0}")")"
 export APPDIR="${HERE}"
@@ -133,8 +135,8 @@ needed = {
     "dbus": "sudo dnf install dbus-python",
     "sounddevice": "pip install sounddevice",
     "numpy": "pip install numpy",
-    "torch": "pip install torch",
-    "kestrel": "pip install kestrel",
+    "sherpa_onnx": "pip install sherpa-onnx",
+    "tokenizers": "pip install tokenizers",
     "pystray": "pip install pystray",
     "PIL": "pip install pillow",
     "Xlib": "pip install python-xlib",

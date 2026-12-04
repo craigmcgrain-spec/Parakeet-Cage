@@ -13,8 +13,7 @@ import pytest
 
 from parakeet_cage.lexicon import Entry, Lexicon, Result, piece_counter_for
 
-MODEL_DIR = Path(__file__).resolve().parent.parent / "models" / "parakeet-redux"
-TOKENIZER = MODEL_DIR / "tokenizer.json"
+from parakeet_cage.lexicon import RARITY_TOKENIZER as TOKENIZER
 
 
 @pytest.fixture

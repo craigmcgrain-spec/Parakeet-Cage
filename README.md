@@ -4,21 +4,29 @@ Push-to-talk dictation for the Linux desktop. Hold a hotkey, speak, release — 
 lands in whatever text field currently has focus. Inference is **fully local**: no network calls,
 no telemetry, no cloud, no API keys.
 
-Powered by [**Moondream Parakeet Redux**](https://huggingface.co/moondream/parakeet-redux), a
-178 MB 1.58-bit (ternary) ASR model that fits in memory and runs on the CPU.
+Powered by NVIDIA's [**Parakeet TDT 0.6b v2**](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2)
+English speech model, run on the CPU through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
+(int8 ONNX, no PyTorch, no GPU needed).
 
 ```mermaid
 flowchart LR
-  K[hold hotkey] --> R[record 48 kHz mono] --> P[resample to 16 kHz] --> A[local Parakeet ASR] --> T[spoken punctuation + personal dictionary] --> V[Ctrl+V at the focused cursor]
+  K[hold hotkey] --> R[record 16 kHz mono, from a 0.4 s pre-roll] --> P[clean: high-pass, normalise, pad] --> A[local Parakeet ASR, biased to your words] --> T[spoken punctuation + personal dictionary] --> V[Ctrl+V at the focused cursor]
 ```
 
 ## Features
 
 - **Push-to-talk** global hotkey, rebindable from the tray menu.
-- **Fully offline** ASR — the model is loaded from local weights, HuggingFace telemetry and
-  remote snapshot checks are disabled in-process, and the running app makes no network calls at
-  all (the weights are fetched once, by `install.sh` or `--fetch-model`, after asking).
-- **25 languages** detected automatically by the model.
+- **Fully offline** ASR — the model is loaded from local files by sherpa-onnx, which has no
+  network code path, and the running app makes no network calls at all (the model is fetched
+  once, by `install.sh` or `--fetch-model`, after asking).
+- **English**, with punctuation and capitalisation from the model.
+- **No clipped words**: the microphone stays open with a short pre-roll buffer, so the first
+  syllable is captured even though the hotkey is pressed as you start speaking, and recording
+  continues for a quarter second after release.
+- **Your words are recognised, not just corrected**: dictionary words are passed to the decoder
+  as hotwords, so beam search is biased toward them while it decodes.
+- **Measure it**: `parakeet-cage --bench-record DIR` / `--bench DIR` score word error rate on
+  your own voice.
 - **Tray status icon**: green = idle, red = recording, amber = transcribing.
 - **Works on Wayland, including native Wayland clients** — text is injected through the
   `xdg-desktop-portal` RemoteDesktop virtual keyboard, with `wtype`, `xdotool` and `pynput`
@@ -39,15 +47,16 @@ flowchart LR
 
 | Component | Notes |
 |---|---|
-| Linux | X11 or Wayland. Developed and tested on Fedora 44 / KDE Plasma 6.7 Wayland. |
-| Python | 3.11 or newer (`tomllib`); 3.14 tested. |
+| Linux | X11 or Wayland. Developed on Fedora 44 / KDE Plasma 6.7 Wayland; Fedora 45 (Python 3.15) supported. |
+| Python | 3.11 or newer (`tomllib`). The installer builds a private venv for whatever `python3` is. |
 | GTK 3 + PyGObject | tray icon and settings dialog |
 | dbus-python | KDE Klipper clipboard access and the portal virtual keyboard |
-| sounddevice / PortAudio | microphone capture |
+| sounddevice / PortAudio | microphone capture (`portaudio` package) |
+| sherpa-onnx | speech recognition runtime; pip installs it into the venv (wheels for 3.11–3.15) |
 | `wl-clipboard` (`wl-copy`/`wl-paste`) | clipboard on Wayland (or Klipper via D-Bus) |
 | `xdg-desktop-portal` (with RemoteDesktop support) | keystroke injection on Wayland |
 | `pynput` (optional) | extra X11 keystroke fallback: `pip install --user -e '.[x11]'` (needs `python3-devel` + `gcc`) |
-| Model weights | ~178 MB; arrive with the clone through git-lfs, or `./install.sh` fetches them — see [Model weights](#model-weights) |
+| Speech model | ~482 MB download, ~661 MB on disk; `./install.sh` asks, then fetches it — see [Speech model](#speech-model) |
 
 ## Install
 
@@ -62,10 +71,10 @@ anything without asking:
 
 | Stage | What it does |
 |---|---|
-| preflight | python ≥ 3.11, pip, git, git-lfs, PyGObject, dbus-python, sounddevice, wl-clipboard and the portal; prints the `dnf`/`apt`/`pacman` line for anything missing, and offers to run it on a known distribution |
-| app | `python3 -m pip install --user -e .` (editable, so the clone stays the source of truth) |
+| preflight | python ≥ 3.11, pip, venv, git, PyGObject, dbus-python, PortAudio, wl-clipboard and the portal; prints the `dnf`/`apt`/`pacman` line for anything missing, and offers to run it on a known distribution |
+| app | creates `~/.local/share/parakeet-cage/venv` (`--system-site-packages`, so PyGObject and dbus-python come from your distribution), `pip install -e .` into it, and links `~/.local/bin/parakeet-cage` to it. A venv built for an older Python (after a Fedora upgrade) is rebuilt automatically |
 | desktop | writes `~/.local/share/applications/parakeet-cage.desktop` with an **absolute** `Exec` (a GUI session's `PATH` need not contain `~/.local/bin`) and the icon into the hicolor theme, so the app appears in your application menu |
-| model | uses the weights already in the clone (git-lfs) if they are there, otherwise **asks** whether to download the ~178 MB Parakeet Redux weights, then verifies every file's sha256 |
+| model | **asks** whether to download the speech model (~482 MB from the sherpa-onnx GitHub releases), then verifies the archive and every extracted file by sha256 |
 | finish | next steps, and the command to re-run any part |
 
 Non-interactive use: `./install.sh --yes` (accept the download), `./install.sh --no-model`,
@@ -73,42 +82,38 @@ Non-interactive use: `./install.sh --yes` (accept the download), `./install.sh -
 `parakeet-cage-install` re-runs the same installer, and `parakeet-cage --fetch-model` fetches just
 the weights.
 
-### Model weights
+### Speech model
 
-The weights are pinned to one revision of
-[`moondream/parakeet-redux`](https://huggingface.co/moondream/parakeet-redux) with a known size and
-sha256 for each file, so they can arrive in either of two ways:
+The model is pinned: one release archive of
+[`sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
+with a known size and sha256, and a known size and sha256 for each of the five files taken from it
+(`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`, `tokens.txt`, `README.md`). It is
+installed into `~/.local/share/parakeet-cage/models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`.
 
-| Way | How | When |
-|---|---|---|
-| with the clone | **git-lfs** downloads them during `git clone` (170 MB; needs `git lfs install` once per machine) | you have git-lfs |
-| at install time | `./install.sh` asks, then downloads and verifies them into `~/.local/share/parakeet-cage/models/parakeet-redux` | no git-lfs, or you declined |
+**The app never uses the network while it runs.** The download happens only at install time or
+with `parakeet-cage --fetch-model`.
 
-**The app never uses the network while it runs.** It reads the weights from disk with HuggingFace
-telemetry and snapshot checks disabled in-process; the download above happens only at install time,
-and `parakeet-cage --fetch-model` is the only other command that ever contacts a server.
+Search order, first *usable* directory wins: the path in your config (`[model] path`, empty by
+default), `models/<model>` inside the clone (for development), then the per-user directory above.
+A directory is usable only when every file has its pinned size, so a half-finished copy can never
+shadow a working one.
 
-Search order, first *usable* directory wins:
-
-1. the path in your config (`[model] path`), e.g. `models/parakeet-redux`
-2. `~/.local/share/parakeet-cage/models/parakeet-redux` (or `$XDG_DATA_HOME/...`)
-3. `~/.cache/huggingface/hub/models--moondream--parakeet-redux/snapshots/2bf1286...`
-
-A directory is usable only when all four files match the pinned sizes: `model.safetensors`,
-`config.json`, `tokenizer.json`, `ternary.json`. A git-lfs **pointer** file (the 130-byte stub you
-get from a clone without git-lfs) is recognised and skipped instead of being handed to the runtime,
-so a broken first path can never shadow a working copy later in the list.
+Why this model: on the sherpa-onnx project's FLEURS English test, Parakeet TDT 0.6b **v2** scores
+6.5% WER against 11.2% for the multilingual v3 that Parakeet Redux was compressed from, and
+sherpa-onnx ships wheels for current Python releases, where the Redux runtime (kestrel) stops at
+Python 3.14.
 
 ### Manual install
 
 Same thing, by hand:
 
 ```bash
-git lfs install && git lfs pull        # or skip, and let --fetch-model get the weights
-sudo dnf install python3-gobject gtk3 dbus-python wl-clipboard   # Fedora
-python3 -m pip install --user -e .
-python3 -m pip install --user -e '.[x11]'   # optional: XTest fallback (needs python3-devel, gcc)
-parakeet-cage --fetch-model            # ~178 MB, sha256-verified, only if you skipped git-lfs
+sudo dnf install python3-gobject gtk3 dbus-python wl-clipboard portaudio   # Fedora
+python3 -m venv --system-site-packages ~/.local/share/parakeet-cage/venv
+~/.local/share/parakeet-cage/venv/bin/pip install -e .
+~/.local/share/parakeet-cage/venv/bin/pip install -e '.[x11]'   # optional XTest fallback (python3-devel, gcc)
+ln -sf ~/.local/share/parakeet-cage/venv/bin/parakeet-cage ~/.local/bin/
+parakeet-cage --fetch-model            # ~482 MB, sha256-verified
 ```
 
 ### AppImage
@@ -119,8 +124,7 @@ chmod +x dist/Parakeet-Cage-*-x86_64.AppImage
 ./dist/Parakeet-Cage-*-x86_64.AppImage
 ```
 
-The AppImage bundles the application and the model weights (the build fails if the clone only has
-git-lfs pointer stubs, instead of shipping an image that cannot transcribe); it uses the host's
+The AppImage bundles the application (and, with `PARAKEET_BUNDLE_MODEL=1`, the speech model); it uses the host's
 Python 3, PyGObject and dbus-python (see [AppImage packaging](#appimage-packaging)).
 
 ## Usage
@@ -170,11 +174,18 @@ record = "F9"
 quit = "ctrl+shift+q"
 
 [model]
-path = "models/parakeet-redux"   # local weights directory, never a download
+path = ""                         # "" = the installed model; or a local model directory
 device = "cpu"
+num_threads = 0                   # 0 = up to 4
+hotwords = true                   # bias decoding toward your dictionary words (beam search)
+hotwords_score = 1.5              # higher = stronger bias; too high adds false matches
 
 [audio]
 device = ""                       # "" = system default input, or a device name/index
+keep_open = true                  # keep the mic open while idle, for the pre-roll (KDE shows it in use)
+preroll_ms = 400                  # audio kept from before the hotkey press
+tail_ms = 250                     # keep recording this long after release
+normalize = true                  # lift quiet microphones to a steady level
 
 [text]
 punctuation = true                # spoken commands -> symbols
@@ -262,7 +273,8 @@ Matching is case-insensitive and whole-word only, and it is deliberately tiered:
 | phonetic (consonant skeleton, *exactly* equal) | only when the heard word is *rare* |
 | one skeleton edit away, or blocked by the rarity guard | never applied — becomes an Auto candidate |
 
-Rarity is measured with the model's own tokenizer: words it knows cost one or two subword pieces
+Rarity is measured with a subword tokenizer shipped in the package (`parakeet_cage/data/rarity-tokenizer.json`,
+the 8192-piece vocabulary the guard was calibrated on): common words cost one or two subword pieces
 (`our` 1, `socket` 2) while misheard rare words are spelled out (`castrell` 4, `parakita` 3). That
 is what stops `our → OAuth` and `Socket → WebSocket` from corrupting ordinary sentences — they land
 in Auto as candidates instead. Skeleton *equality* is required for the same reason: `castle` is one
@@ -272,7 +284,9 @@ are only ever proposals.
 ```bash
 parakeet-cage --pending        # list Auto's candidates with how often each was seen
 parakeet-cage --dictionary     # open the dictionary window (also in the tray menu)
-parakeet-cage --fetch-model    # download and verify the weights (~178 MB), then exit
+parakeet-cage --fetch-model    # download and verify the speech model (~482 MB), then exit
+parakeet-cage --bench-record ~/parakeet-bench   # record your own benchmark phrases
+parakeet-cage --bench ~/parakeet-bench          # word error rate on them, per setting
 ```
 
 The window shows both stores: **Your dictionary** (spelling, aliases, on/off, hit count) and
@@ -282,9 +296,11 @@ writes both files and the daemon uses them on your next dictation; `Esc` closes.
 interrupts dictation — after a change, the tray menu offers **Undo last correction**, which
 re-pastes the transcript exactly as the model heard it.
 
-Honest limits: a dictionary **cannot** improve recognition on this model — the Parakeet TDT runtime
-refuses decoder hints (`"Parakeet TDT does not support an initial prompt"`, and unknown options such
-as `hotwords` are rejected), so a word list only rewrites text. On synthetic test speech, 7 of 12
+**Hotwords.** Since 2.0 every enabled word in both stores (the spelling, never the aliases) is also
+handed to the decoder: sherpa-onnx's beam search gives it a bonus while decoding, so a rare word can
+be recognised outright instead of repaired afterwards. Turn it off with `[model] hotwords = false`
+(greedy decoding, slightly faster), or tune `hotwords_score`. The rewriting described above stays
+as a second line of defence. Under Parakeet Redux (1.x), which accepted no hints, 7 of 12
 rare/technical words were recovered this way (2 already correct, 2 by edit distance, 3 by
 phonetics alone); the rest came back as unrelated real words and need review, not matching.
 
@@ -296,15 +312,18 @@ Single Python process, four threads:
 |---|---|---|
 | Main | tray icon + GLib main loop (also dispatches portal replies) | `tray.py` |
 | Hotkey | X11 key grab loop, state machine | `hotkey.py` |
-| Audio | `sounddevice` InputStream callback, buffer + resample | `audio.py` |
+| Audio | `sounddevice` InputStream callback: pre-roll ring buffer while idle, recording buffer while held | `audio.py` |
 | ASR | background model warm-up and inference/paste job | `transcriber.py`, `app.py` |
 
 State machine: `IDLE → RECORDING → TRANSCRIBING → IDLE`, driven by key press/release with an
 auto-repeat debounce. Presses during `TRANSCRIBING` are ignored.
 
-Audio is captured at the device's native rate (auto-negotiated from a candidate list) as 16-bit
-mono and interpolated to exactly 16 kHz before inference; `kestrel`'s Parakeet runtime is fed an
-in-memory WAV.
+Audio is captured as 16-bit mono at 16 kHz when the device accepts it (PipeWire resamples well),
+otherwise at the device's native rate and resampled with a band-limited FFT resampler. Before
+inference the DC offset and rumble below ~80 Hz are removed, the peak is normalised to about
+-3 dBFS (at most +26 dB of gain), and 0.3 s of silence is padded on both ends. Recordings longer
+than 20 s are split at the quietest point between words, since Parakeet degrades on very long
+single clips.
 
 ### Text injection
 
@@ -341,9 +360,17 @@ application already holds that key — usually a second Parakeet Cage instance (
 source checkout, for example). Only one instance can own a global hotkey, and the second one will
 not dictate until the first exits.
 
-**`Parakeet Redux weights are not installed`.** The error lists every path it tried and why each
-failed (missing, git-lfs pointer, wrong size). Fix it with `./install.sh` from the clone, or
-`git lfs install && git lfs pull`, or `parakeet-cage --fetch-model`.
+**`The speech model is not installed`.** The error lists every path it tried and why each failed
+(missing, wrong size). Fix it with `./install.sh` from the clone, or `parakeet-cage --fetch-model`.
+
+**It stopped working after a distribution upgrade.** Re-run `./install.sh` from the clone: it
+notices that the venv was built for the previous Python and rebuilds it. (Versions before 2.0 were
+installed with `pip install --user`, which a new Python cannot see; Fedora 45's move to Python
+3.15 broke them, and their runtime, kestrel, does not support 3.15 at all.)
+
+**KDE shows the microphone as in use.** That is the pre-roll: the input stream stays open while the
+app runs so the first syllable is not lost. Set `[audio] keep_open = false` to open the microphone
+only while the hotkey is held, at the cost of clipped first words.
 
 **Quit hotkey conflicts.** Release the record hotkey before pressing the quit combination; only one
 hotkey is handled at a time.
@@ -362,7 +389,8 @@ rarity-checked fuzzy match.
 ## Development
 
 ```bash
-python3 -m pytest -q          # 180 tests
+python3 -m pytest -q          # 200 tests; the real-model tests run when the model is installed
+                              # (or PARAKEET_TEST_MODEL_DIR points at it)
 ```
 
 | Path | Contents |
@@ -376,34 +404,34 @@ python3 -m pytest -q          # 180 tests
 | `packaging/` | AppImage build script and desktop entry |
 | `docs/superpowers/` | design spec and implementation plan |
 
-The weights themselves live in git-lfs (`.gitattributes`): `git lfs install` once per machine, then
-a clone brings them; `tests/test_model_store.py` covers the pointer/size/sha256 checks with
-zero-byte sparse files, so the suite never needs the 177 MB file.
+The speech model is never committed: `models/` is ignored, and `tests/test_model_store.py` exercises
+the archive download and verification with a tiny synthetic archive.
 
 ### AppImage packaging
 
-`packaging/build_appimage.sh` builds an AppDir (application code, model weights, attribution files,
+`packaging/build_appimage.sh` builds an AppDir (application code, optionally the speech model, attribution files,
 desktop entry, generated icon) and runs `appimagetool` (downloaded automatically if absent) to
 produce `dist/Parakeet-Cage-<version>-x86_64.AppImage`.
 
 It is a **thin** bundle: Python 3, PyGObject, dbus-python and the pip dependencies come from the
 host, because GTK/PyGObject extensions are compiled against the host interpreter and cannot be made
 portable by copying them. The spec's "bundle every pip dependency" goal is therefore only partially
-met (see `CHANGELOG.md`); the weights themselves *are* bundled, so no model download is needed.
+met (see `CHANGELOG.md`). The ~661 MB model is not bundled by default; the image finds it in the
+usual search paths (`parakeet-cage --fetch-model`).
 
 ```bash
-PARAKEET_BUNDLE_MODEL=0 ./packaging/build_appimage.sh   # small image, model from the search paths
+PARAKEET_BUNDLE_MODEL=1 ./packaging/build_appimage.sh   # self-contained image with the model inside
 ```
 
 ## Credits and license
 
-**Parakeet Redux** — the speech model that does the actual work — is by
-[Moondream](https://moondream.ai): [`moondream/parakeet-redux`](https://huggingface.co/moondream/parakeet-redux),
-licensed **CC-BY-4.0**, a 1.58-bit ternary build of
-[NVIDIA's `parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), run through
-Moondream's [kestrel/Photon](https://moondream.ai/photon) inference engine. See
-[the release post](https://moondream.ai/blog/introducing-parakeet-redux-and-ultra) and
-[CREDITS.md](CREDITS.md) for the full attribution and third-party notices.
+**Parakeet TDT 0.6b v2** — the speech model that does the actual work — was trained by
+[NVIDIA](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) and is licensed **CC-BY-4.0**; the
+int8 ONNX export used here is by the [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) project
+(Apache-2.0), which also provides the inference runtime. Versions 1.x used Moondream's
+[Parakeet Redux](https://huggingface.co/moondream/parakeet-redux); its tokenizer still powers the
+dictionary's rarity guard. See [CREDITS.md](CREDITS.md) for the full attribution and third-party
+notices.
 
-Application code is MIT licensed — see [LICENSE](LICENSE). The bundled model weights are **not**
-covered by that license; they remain CC-BY-4.0 by Moondream.
+Application code is MIT licensed — see [LICENSE](LICENSE). The model is **not** covered by that
+license; it remains CC-BY-4.0 by NVIDIA.

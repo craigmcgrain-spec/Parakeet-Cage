@@ -62,6 +62,34 @@ class StateMachine:
         self._on_quit()
 
 
+# Common spellings that are not X keysym names.
+_KEY_ALIASES = {
+    "esc": "Escape", "enter": "Return", "del": "Delete", "ins": "Insert",
+    "pgup": "Prior", "pageup": "Prior", "pgdn": "Next", "pagedown": "Next",
+    "capslock": "Caps_Lock", "printscreen": "Print", "backspace": "BackSpace",
+}
+
+
+def keysym_candidates(key: str) -> List[str]:
+    """X keysym names to try for a lower-cased key name, most likely first.
+
+    Keysym names are case-sensitive ("Left", "Page_Up", "F9", "space") while the
+    config stores keys lower-cased, so "left" alone would map to nothing.
+    """
+    names = [key]
+    if key in _KEY_ALIASES:
+        names.append(_KEY_ALIASES[key])
+    names.append("_".join(part.capitalize() for part in key.split("_")))
+    names.append(key.upper())
+    if key.startswith("kp_"):
+        names.append("KP_" + "_".join(part.capitalize() for part in key[3:].split("_")))
+    seen = []
+    for name in names:
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
 def parse_hotkey(hotkey_str: str, display: Display):
     """Parse hotkey string into (keycode, modifier_mask)."""
     parts = [p.strip().lower() for p in hotkey_str.split("+")]
@@ -80,10 +108,11 @@ def parse_hotkey(hotkey_str: str, display: Display):
         else:
             key_part = p
 
-    keysym_name = key_part.upper() if key_part.startswith("f") and key_part[1:].isdigit() else key_part
-    keysym = XK.string_to_keysym(keysym_name)
-    if keysym == 0:
-        keysym = XK.string_to_keysym(key_part)
+    keysym = 0
+    for name in keysym_candidates(key_part):
+        keysym = XK.string_to_keysym(name)
+        if keysym:
+            break
 
     keycode = display.keysym_to_keycode(keysym)
     return keycode, modifiers

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
-from typing import Dict, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from parakeet_cage.auto_dictionary import AutoDictionary
 from parakeet_cage.config import TextConfig
@@ -108,6 +108,27 @@ class TextPipeline:
                 logger.warning("Auto dictionary matching failed (%s); continuing without it", e)
 
         return Change(raw=text, final=final, applied=applied, queued=queued)
+
+    def hotwords(self) -> List[str]:
+        """Enabled dictionary words (yours first, then Auto's), for decoder biasing.
+
+        Only the spelling to type is used, never the aliases: aliases are what the
+        model mishears, and boosting them would make the mistake more likely.
+        """
+        words: List[str] = []
+        if self.lexicon is not None:
+            try:
+                self.lexicon.reload_if_changed()
+                words.extend(entry.word for entry in self.lexicon.entries if entry.enabled)
+            except Exception as e:
+                logger.warning("Could not read dictionary words for hotwords: %s", e)
+        if self.auto is not None:
+            try:
+                self.auto.reload_if_changed()
+                words.extend(entry.word for entry in self.auto.entries() if entry.enabled)
+            except Exception as e:
+                logger.warning("Could not read auto dictionary words for hotwords: %s", e)
+        return words
 
     def save_entries(self, entries) -> None:
         """Write edited entries through to the dictionary file (used by the editor window)."""

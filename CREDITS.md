@@ -1,38 +1,36 @@
 # Credits and third-party notices
 
-## Parakeet Redux (speech recognition model)
+## Parakeet TDT 0.6b v2 (speech recognition model)
 
-**This project exists because of Parakeet Redux.** All speech recognition is performed by it.
+All speech recognition is performed by NVIDIA's Parakeet TDT 0.6b v2.
 
-- Model: **Moondream Parakeet Redux** — <https://huggingface.co/moondream/parakeet-redux>
-- Author: **[Moondream](https://moondream.ai)**
+- Model: **NVIDIA `parakeet-tdt-0.6b-v2`** — <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2>
+- Author: **NVIDIA**
 - License: **CC-BY-4.0** (<https://creativecommons.org/licenses/by/4.0/>)
-- Based on: **NVIDIA `parakeet-tdt-0.6b-v3`** — <https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>
-  (languages, tokenizer and output conventions come from the original model)
-- Release post: <https://moondream.ai/blog/introducing-parakeet-redux-and-ultra>
+- Export used: **`sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8`** by the
+  [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) project — the original `.nemo` checkpoint
+  exported to ONNX and quantised to int8. NVIDIA does not endorse this package.
 
-Parakeet Redux is a 1.58-bit (ternary) build of the Parakeet TDT 0.6B v3 architecture: every encoder
-weight is −1, 0 or +1, which brings the weights down to 178 MB while staying within 0.3 WER of the
-original on English and beating it on the 25-language FLEURS set and on long-form audio.
+Attribution required by CC-BY-4.0: the model name, its author (NVIDIA), a link to the license and
+an indication of changes (the int8 ONNX export above). Parakeet Cage does not modify the files: it
+downloads the pinned release archive at install time, verifies it, and runs inference on the CPU.
+The model card (`README.md` from the archive) is installed next to the weights. The model is not
+redistributed by this repository; an AppImage built with `PARAKEET_BUNDLE_MODEL=1` carries the
+model and this file together.
 
-Attribution required by CC-BY-4.0: the model name, its author (Moondream), a link to the license
-and an indication of changes. Parakeet Cage does not modify the weights; it loads
-`model.safetensors` from local disk and runs inference on the CPU. When the AppImage is
-redistributed, this section (and `models/parakeet-redux/` alongside it) must travel with it — the
-build script copies this file into the bundle for that reason.
+## Parakeet Redux (rarity tokenizer; the model of versions 1.x)
 
-This repository **redistributes the unmodified weights** (`models/parakeet-redux/`, through
-git-lfs), and `parakeet-cage --fetch-model` installs the same pinned revision for users who do not
-have git-lfs; both are covered by the attribution above.
+- **Moondream Parakeet Redux** — <https://huggingface.co/moondream/parakeet-redux>, by
+  [Moondream](https://moondream.ai), **CC-BY-4.0**, based on NVIDIA `parakeet-tdt-0.6b-v3`.
+- Versions 1.x ran all recognition on it. Since 2.0 only its unmodified `tokenizer.json` is
+  redistributed, as `parakeet_cage/data/rarity-tokenizer.json`: the personal dictionary uses its
+  subword piece counts to tell common words from misheard rare ones.
 
 ## Inference engine
 
-- **kestrel** (0.9.1) and the **Photon** runtime by Moondream — <https://moondream.ai/photon>.
-  `parakeet_cage/transcriber.py` builds its Parakeet runtime through `kestrel.models.registry`.
-  Distributed as separate PyPI packages; check the license metadata of `kestrel`,
-  `kestrel-native`, `kestrel-kernels` and `moondream` for their terms (the `kestrel-kernels`
-  distributions declare a proprietary license). These packages are **not** redistributed by this
-  repository or by the AppImage built here — they are installed by the user.
+- **sherpa-onnx** by the k2-fsa project — <https://github.com/k2-fsa/sherpa-onnx>, Apache-2.0,
+  installed from PyPI (it bundles ONNX Runtime, MIT). `parakeet_cage/transcriber.py` builds an
+  `OfflineRecognizer` for the NeMo transducer model, with hotword-biased beam search.
 
 ## Third-party software used at runtime
 
@@ -42,16 +40,15 @@ the authoritative text.
 | Project | Used for | License |
 |---|---|---|
 | [sounddevice](https://python-sounddevice.readthedocs.io) | microphone capture (PortAudio) | MIT |
-| [numpy](https://numpy.org) | resampling, buffer handling | BSD-3-Clause |
-| [torch](https://pytorch.org) | tensor runtime required by kestrel | BSD-3-Clause (PyTorch) |
+| [numpy](https://numpy.org) | resampling, signal chain, buffer handling | BSD-3-Clause |
+| [tokenizers](https://github.com/huggingface/tokenizers) | dictionary rarity guard | Apache-2.0 |
 | [python-xlib](https://github.com/python-xlib/python-xlib) | global hotkey grabs | LGPL-2.1+ |
 | [pystray](https://github.com/moses-palmer/pystray) | system tray icon | LGPL-3.0 |
 | [Pillow](https://python-pillow.org) | tray icon rendering | MIT-CMU |
 | [pynput](https://github.com/moses-palmer/pynput) | X11-only keystroke fallback | LGPL-3.0 |
 | [PyGObject](https://pygobject.gnome.org) / GTK 3 | settings dialog, tray main loop | LGPL-2.1+ |
 | [dbus-python](https://gitlab.freedesktop.org/dbus/dbus-python) | Klipper clipboard, portal virtual keyboard | MIT (Expat) |
-| [git-lfs](https://git-lfs.com) | ships the model weights with the repository clone | MIT |
-| *huggingface.co* | hosts the weights `install.sh` / `--fetch-model` download (plain `urllib`, no client library) | model CC-BY-4.0 |
+| *github.com* (sherpa-onnx releases) | hosts the model archive `install.sh` / `--fetch-model` download (plain `urllib`) | model CC-BY-4.0 |
 | [wl-clipboard](https://github.com/bugaevc/wl-clipboard) | clipboard on Wayland | MIT |
 
 ## System interfaces

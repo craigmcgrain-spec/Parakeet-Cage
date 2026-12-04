@@ -137,3 +137,15 @@ def test_hotkey_held_by_another_client_is_reported_not_silently_ignored(caplog):
         listener.stop()
         root.ungrab_key(keycode, X.AnyModifier)
         holder.sync()
+
+
+def test_keysym_candidates_cover_case_sensitive_names():
+    from Xlib import XK
+
+    from parakeet_cage.hotkey import keysym_candidates
+
+    for key, keysym_name in [("left", "Left"), ("page_up", "Page_Up"), ("f9", "F9"),
+                             ("space", "space"), ("esc", "Escape"), ("kp_enter", "KP_Enter"),
+                             ("return", "Return")]:
+        found = [XK.string_to_keysym(name) for name in keysym_candidates(key)]
+        assert XK.string_to_keysym(keysym_name) in found, key
